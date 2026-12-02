@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Late Line, Big Laugh — deterministic entrypoint.
-// Reads a text file from the input directory, finds the latest timestamped
+// Reads text files from the input directory, finds the latest timestamped
 // line, and emits a deterministic "laugh" payload derived from that line.
 
 import { readFileSync, readdirSync, existsSync, writeFileSync, mkdirSync } from 'node:fs';
@@ -12,151 +12,131 @@ const OUTPUT_DIR = '/output';
 function resolveInputDir(): string {
   const candidates = [INPUT_DIR, '/input', process.cwd(), process.cwd() + '/input'];
   for (const dir of candidates) {
-    if (existsSync(dir) && readdirSync(dir).length > 0) return dir;
+    if (dir && existsSync(dir)) return dir;
   }
   return INPUT_DIR;
 }
 
-function readLines(dir: string): string[] {
-  const lines: string[] = [];
-  const walk = (current: string): void => {
-    let entries;
-    try {
-      entries = readdirSync(current, { withFileTypes: true });
-    } catch {
-      return;
+function walk(dir: string, out: string[]): void {
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const dirent of entries) {
+    const full = join(dir, dirent.name);
+    if (dirent.isDirectory()) {
+      walk(full, out);
+    } else if (dirent.isFile()) {
+      out.push(full);
     }
-    for (const dirent of entries) {
-      const full = join(current, dirent.name);
-      if (dirent.isDirectory()) {
-        walk(full);
-      } else if (dirent.isFile()) {
-        try {
-          const content = readFileSync(full, 'utf8');
-          for (const raw of content.split(/\r?\n/)) {
-            if (raw.length > 0) lines.push(raw);
-          }
-        } catch {
-          // skip unreadable file
-        }
+  }
+}
+
+function readLines(filePath: string): string[] {
+  let raw: string;
+  try {
+    raw = readFileSync(filePath, 'utf8');
+  } catch {
+    return [];
+  }
+  return raw.split(/\r?\n/);
+}
+
+function isTimestamped(line: string): boolean {
+  return /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2})?/.test(line.trim());
+}
+
+function parseTs(line: string): number {
+  const m = line.trim().match(/^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?/);
+  if (!m) return NaN;
+  const [, y, mo, d, h, mi, s] = m;
+  return Date.UTC(+y, +mo - 1, +d, +h, +mi, s ? +s : 0);
+}
+
+function normalize(line: string): string {
+  return line.replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+function pickLatest(files: string[]): { file: string; line: string } | null {
+  let best: { file: string; line: string; ts: number } | null = null;
+  for (const file of files) {
+    for (const line of readLines(file)) {
+      if (!isTimestamped(line)) continue;
+      const ts = parseTs(line);
+      if (Number.isNaN(ts)) continue;
+      if (!best || ts > best.ts || (ts === best.ts && line < best.line)) {
+        best = { file, line, ts };
       }
     }
-  };
-  walk(dir);
-  return lines;
-}
-
-// ISO-ish timestamp like 2026-12-02T16:04:37Z or 2026-12-02 16:04:37
-const TS_RE = /(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})/;
-
-function bestLine(lines: string[]): string {
-  let best = '';
-  let bestKey = '';
-  for (const line of lines) {
-    const m = TS_RE.exec(line);
-    if (!m) continue;
-    const key = m[1] + m[2] + m[3] + m[4] + m[5] + m[6];
-    if (best === '' || key > bestKey) {
-      best = line;
-      bestKey = key;
-    }
   }
-  return best;
+  return best ? { file: best.file, line: best.line } : null;
 }
 
-function sha256(input: string): string {
-  const bytes = Buffer.from(input, 'utf8');
-  const len = bytes.length;
-  const bitLen = len * 8;
-  const withOne = Buffer.alloc(len + 1 + 8);
-  bytes.copy(withOne, 0, 0, len);
-  withOne[len] = 0x80;
-  // 64-bit big-endian bit length
-  const hi = Math.floor(bitLen / 0x100000000);
-  const lo = bitLen >>> 0;
-  withOne.writeUInt32BE(hi >>> 0, len + 1 + 4);
-  withOne.writeUInt32BE(lo >>> 0, len + 1 + 8);
-
-  const K = new Uint32Array(64);
-  const KV: number[] = [
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+function derive(line: string): string {
+  const words = normalize(line).split(' ').filter(Boolean);
+  const core = words.length ? words.join(' ') : 'late line big laugh';
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < core.length; i++) {
+    const c = core.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ c, 0x85ebca6b) >>> 0;
+  }
+  const seed = (h1 ^ h2) >>> 0;
+  const pick = (arr: string[], k: number) => arr[k % arr.length];
+  const setups = [
+    'The punchline arrives fashionably late,',
+    'A joke told past its deadline,',
+    'The last line lands after the show,',
+    'A comedy that missed its cue,',
+    'The finale shows up late,',
   ];
-  for (let i = 0; i < 64; i++) K[i] = KV[i] >>> 0;
-
-  const h = new Uint32Array([
-    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-  ]);
-
-  const w = new Uint32Array(64);
-  const rotr = (x: number, n: number): number => ((x >>> n) | (x << (32 - n))) >>> 0;
-
-  const padded = withOne;
-  const totalLen = padded.length;
-  for (let off = 0; off < totalLen; off += 64) {
-    for (let i = 0; i < 16; i++) {
-      w[i] = padded.readUInt32BE(off + i * 4);
-    }
-    for (let i = 16; i < 64; i++) {
-      const s0 = (rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3)) >>> 0;
-      const s1 = (rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10)) >>> 0;
-      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
-    }
-    let a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
-    for (let i = 0; i < 64; i++) {
-      const S1 = (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) >>> 0;
-      const ch = ((e & f) ^ (~e & g)) >>> 0;
-      const t1 = (hh + S1 + ch + K[i] + w[i]) >>> 0;
-      const S0 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) >>> 0;
-      const maj = ((a & b) ^ (a & c) ^ (b & c)) >>> 0;
-      const t2 = (S0 + maj) >>> 0;
-      hh = g;
-      g = f;
-      f = e;
-      e = (d + t1) >>> 0;
-      d = c;
-      c = b;
-      b = a;
-      a = (t1 + t2) >>> 0;
-    }
-    h[0] = (h[0] + a) >>> 0;
-    h[1] = (h[1] + b) >>> 0;
-    h[2] = (h[2] + c) >>> 0;
-    h[3] = (h[3] + d) >>> 0;
-    h[4] = (h[4] + e) >>> 0;
-    h[5] = (h[5] + f) >>> 0;
-    h[6] = (h[6] + g) >>> 0;
-    h[7] = (h[7] + hh) >>> 0;
-  }
-
-  const out = Buffer.alloc(32);
-  for (let i = 0; i < 8; i++) out.writeUInt32BE(h[i], i * 4);
-  return out.toString('hex');
+  const tails = [
+    'and the audience laughs anyway.',
+    'and the whole room cracks up.',
+    'and the late line wins the night.',
+    'and the delay becomes the joke.',
+    'and nobody minds the wait.',
+  ];
+  const setups2 = [
+    'Late lines hit different:',
+    'When the punchline is late,',
+    'A delayed joke:',
+    'The late line says:',
+    'Comedy on a delay:',
+  ];
+  const tails2 = [
+    'the laugh is bigger.',
+    'everyone laughs louder.',
+    'the wait pays off.',
+    'the joke lands twice.',
+    'the room roars.',
+  ];
+  const mode = seed % 2;
+  const s = mode === 0 ? pick(setups, seed) : pick(setups2, seed);
+  const t = mode === 0 ? pick(tails, seed >>> 3) : pick(tails2, seed >>> 3);
+  return `${s} ${core} ${t}`;
 }
 
 function main(): void {
   const dir = resolveInputDir();
-  const lines = readLines(dir);
-  const chosen = bestLine(lines);
-
-  const digest = sha256(chosen || '(no timestamped line)');
+  const files: string[] = [];
+  walk(dir, files);
+  const chosen = pickLatest(files);
+  const source = chosen ? chosen.line : 'no timestamped line found';
+  const sourceFile = chosen ? chosen.file : '';
+  const laugh = derive(source);
   const payload = {
-    laugh: 'HaHaHa',
-    source_line: chosen || '(no timestamped line)',
-    digest,
-    line_count: lines.length,
+    competition: 'Late Line, Big Laugh',
+    source_line: source,
+    source_file: sourceFile,
+    laugh,
   };
-
   mkdirSync(OUTPUT_DIR, { recursive: true });
-  const outPath = join(OUTPUT_DIR, 'laugh.json');
-  writeFileSync(outPath, JSON.stringify(payload, null, 2) + '\n', 'utf8');
-  writeFileSync(join(OUTPUT_DIR, 'laugh.txt'), payload.laugh + '\n', 'utf8');
+  writeFileSync(join(OUTPUT_DIR, 'laugh.json'), JSON.stringify(payload, null, 2) + '\n', 'utf8');
+  writeFileSync(join(OUTPUT_DIR, 'laugh.txt'), laugh + '\n', 'utf8');
 }
 
 main();
