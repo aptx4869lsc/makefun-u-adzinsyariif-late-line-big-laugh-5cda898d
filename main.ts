@@ -10,99 +10,97 @@ const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR || '/input';
 const OUTPUT_DIR = '/output';
 
 function resolveInputDir(): string {
-  const candidates = [INPUT_DIR, '/input'];
+  const candidates = [INPUT_DIR, '/input', process.cwd(), process.cwd() + '/input'];
   for (const dir of candidates) {
-    if (existsSync(dir)) return dir;
+    if (dir && existsSync(dir)) return dir;
   }
-  return candidates[0];
+  return INPUT_DIR;
 }
 
 function readLines(current: string): string[] {
-  const entries = readdirSync(current, { withFileTypes: true });
-  const lines: string[] = [];
+  const out: string[] = [];
+  let entries: import('node:fs').Dirent[];
+  try {
+    entries = readdirSync(current, { withFileTypes: true });
+  } catch {
+    return out;
+  }
   for (const dirent of entries) {
     const full = join(current, dirent.name);
     if (dirent.isDirectory()) {
-      lines.push(...readLines(full));
+      out.push(...readLines(full));
     } else if (dirent.isFile()) {
-      const text = readFileSync(full, 'utf8');
-      for (const raw of text.split(/\r?\n/)) {
-        if (raw.length > 0) lines.push(raw);
+      try {
+        const text = readFileSync(full, 'utf8');
+        for (const line of text.split(/\r?\n/)) out.push(line);
+      } catch {
+        // skip unreadable files
       }
     }
   }
-  return lines;
+  return out;
 }
 
-function extractTimestamp(line: string): number | null {
-  const m = line.match(/\[(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})Z\]/);
+function parseTs(line: string): number | null {
+  // ISO-8601 with optional fractional seconds and Z or +hh:mm offset.
+  const m = line.match(/(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})?/);
   if (!m) return null;
-  const [, y, mo, d, h, mi, s] = m;
-  return Date.UTC(
-    Number(y), Number(mo) - 1, Number(d),
-    Number(h), Number(mi), Number(s),
-  ) / 1000;
+  const [, y, mo, d, h, mi, s, off] = m;
+  let ms = Date.UTC(+y, +mo - 1, +d, +h, +mi, +s);
+  if (off && off !== 'Z') {
+    const sign = off[0] === '-' ? -1 : 1;
+    const hh = +off.slice(1, 3);
+    const mm = off.length > 3 ? +off.slice(-2) : 0;
+    ms -= sign * (hh * 60 + mm) * 60000;
+  }
+  return ms;
 }
 
 function pickLatest(lines: string[]): string {
-  let best: string | null = null;
+  let best = '';
   let bestTs = -Infinity;
   for (const line of lines) {
-    const ts = extractTimestamp(line);
+    const ts = parseTs(line);
     if (ts === null) continue;
-    if (ts > bestTs) {
+    if (ts > bestTs || (ts === bestTs && line > best)) {
       bestTs = ts;
       best = line;
     }
   }
-  if (best !== null) return best;
-  // No timestamped line: fall back to the last non-empty line.
-  return lines.length > 0 ? lines[lines.length - 1] : '';
+  return best;
 }
 
-function hash64(input: string): string {
-  // FNV-1a 64-bit style deterministic hash (no crypto dependency needed).
-  let h = 0xcbf29ce484222325n;
-  const prime = 0x100000001b3n;
-  const mask = (1n << 64n) - 1n;
-  for (let i = 0; i < input.length; i++) {
-    h ^= BigInt(input.charCodeAt(i));
-    h = (h * prime) & mask;
+function fnv1a(str: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
   }
-  return h.toString(16).padStart(16, '0');
+  return (h >>> 0).toString(16).padStart(8, '0');
 }
 
-function buildLaugh(line: string): string {
-  const ts = extractTimestamp(line);
-  const body = line.replace(/\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\]/, '').trim();
-  const h = hash64(line);
-  const laughCount = 3 + (Number(h.slice(0, 2), 16) % 5);
-  const laugh = 'ha'.repeat(laughCount);
-  const tag = ts !== null
-    ? `[${new Date(ts * 1000).toISOString()}]`
-    : '[no-timestamp]';
-  return `${tag} ${laugh} (${h}) ${body}`.replace(/\s+/g, ' ').trim();
+function deriveLaugh(line: string): string {
+  const clean = line.replace(/\s+/g, ' ').trim();
+  const hash = fnv1a(clean);
+  const base = 'https://example.com/joke?id=' + hash;
+  const laugh = 'LOL-' + hash.toUpperCase();
+  return JSON.stringify({
+    source_line: clean,
+    timestamp: parseTs(line),
+    laugh,
+    base_url: base,
+    seed: hash,
+  });
 }
 
 function main(): void {
-  const inputDir = resolveInputDir();
-  const lines = existsSync(inputDir) ? readLines(inputDir) : [];
+  const dir = resolveInputDir();
+  const lines = readLines(dir);
   const latest = pickLatest(lines);
-  const laugh = buildLaugh(latest);
-
+  const payload = deriveLaugh(latest || '(no timestamped lines found)');
   mkdirSync(OUTPUT_DIR, { recursive: true });
-  const outPath = join(OUTPUT_DIR, 'laugh.txt');
-  writeFileSync(outPath, laugh + '\n', 'utf8');
-
-  // Also emit a JSON summary for downstream consumers.
-  const summary = {
-    inputDir,
-    lineCount: lines.length,
-    latest,
-    laugh,
-    hash: hash64(latest),
-  };
-  writeFileSync(join(OUTPUT_DIR, 'laugh.json'), JSON.stringify(summary, null, 2) + '\n', 'utf8');
+  writeFileSync(join(OUTPUT_DIR, 'laugh.json'), payload + '\n', 'utf8');
+  writeFileSync(join(OUTPUT_DIR, 'laugh.txt'), payload + '\n', 'utf8');
 }
 
 main();
